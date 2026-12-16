@@ -361,11 +361,10 @@ namespace ARPIANO.Scripts.MIDI
                 return;
 
             string filename = filenameInput != null
-                ? filenameInput.text.Trim()
+                ? filenameInput.text
                 : "PianoRecording";
 
-            foreach (char c in Path.GetInvalidFileNameChars())
-                filename = filename.Replace(c, '_');
+            filename = ScreenMp4Recorder.SanitizeFileName(filename);
 
             if (string.IsNullOrWhiteSpace(filename))
                 filename = "PianoRecording";
@@ -373,9 +372,31 @@ namespace ARPIANO.Scripts.MIDI
             StartCoroutine(SaveRecordingCoroutine(filename));
         }
 
+        public void CancelSave()
+        {
+            if (isSaving)
+                return;
+
+            pendingSaveMidi = false;
+            pendingSaveVideo = false;
+
+            if (savePanel != null)
+                savePanel.SetActive(false);
+
+            SetStatus("Recording save cancelled.");
+        }
+
         private string GetRecordingsDirectory()
         {
             return Path.Combine(Application.persistentDataPath, "Recordings");
+        }
+
+        private string GetVideoDirectory()
+        {
+            if (screenMp4Recorder != null)
+                return screenMp4Recorder.VideoDirectory;
+
+            return Path.Combine(GetRecordingsDirectory(), "Video");
         }
 
         private static string QuoteArgument(string value)
@@ -544,7 +565,13 @@ namespace ARPIANO.Scripts.MIDI
             Directory.CreateDirectory(recordingsDirectory);
 
             string midiPath = Path.Combine(recordingsDirectory, filename + ".mid");
-            string finalVideoPath = Path.Combine(recordingsDirectory, filename + ".mp4");
+            string videoDirectory = GetVideoDirectory();
+            string finalVideoPath = Path.Combine(videoDirectory, filename + ".mp4");
+
+            UnityEngine.Debug.Log(
+                $"[MIDI Recorder] Saving recording '{filename}'. " +
+                $"MIDI directory: {recordingsDirectory}, " +
+                $"video directory: {videoDirectory}");
 
             if (pendingSaveMidi && !SaveMidiFile(filename))
             {
@@ -556,16 +583,26 @@ namespace ARPIANO.Scripts.MIDI
             {
                 SetStatus("Finishing video encoding...");
 
-                while (screenMp4Recorder != null &&
-                    screenMp4Recorder.IsProcessing)
+                if (screenMp4Recorder == null)
+                {
+                    UnityEngine.Debug.LogError(
+                        "[MIDI Recorder] ScreenMp4Recorder is not assigned.");
+                    SetStatus("Could not save the MP4. Check the Console.");
+                    isSaving = false;
+                    yield break;
+                }
+
+                while (screenMp4Recorder.IsProcessing)
                 {
                     yield return null;
                 }
 
-                if (screenMp4Recorder == null ||
-                    !screenMp4Recorder.TryRenameCompletedRecording(
+                if (!screenMp4Recorder.TryRenameCompletedRecording(
                         filename, out string videoPath))
                 {
+                    UnityEngine.Debug.LogError(
+                        $"[MIDI Recorder] Failed to finalize the MP4 recording " +
+                        $"in '{videoDirectory}'.");
                     SetStatus("Could not save the MP4. Check the Console.");
                     isSaving = false;
                     yield break;
@@ -583,6 +620,9 @@ namespace ARPIANO.Scripts.MIDI
                     if (!File.Exists(wavPath) ||
                         new FileInfo(wavPath).Length == 0)
                     {
+                        UnityEngine.Debug.LogError(
+                            $"[MIDI Recorder] Rendered audio is missing or empty: " +
+                            $"'{wavPath}'. Silent video kept at '{videoPath}'.");
                         isSaving = false;
                         yield break;
                     }
@@ -598,20 +638,42 @@ namespace ARPIANO.Scripts.MIDI
                     if (!File.Exists(muxedPath) ||
                         new FileInfo(muxedPath).Length == 0)
                     {
+                        UnityEngine.Debug.LogError(
+                            $"[MIDI Recorder] Muxed video is missing or empty: " +
+                            $"'{muxedPath}'. Silent video kept at '{videoPath}'.");
                         isSaving = false;
                         yield break;
                     }
 
-                    if (File.Exists(finalVideoPath))
-                        File.Delete(finalVideoPath);
+                    try
+                    {
+                        if (File.Exists(finalVideoPath))
+                            File.Delete(finalVideoPath);
 
-                    File.Move(muxedPath, finalVideoPath);
+                        File.Move(muxedPath, finalVideoPath);
 
-                    if (File.Exists(videoPath))
-                        File.Delete(videoPath);
+                        if (!string.Equals(
+                                videoPath,
+                                finalVideoPath,
+                                StringComparison.OrdinalIgnoreCase) &&
+                            File.Exists(videoPath))
+                        {
+                            File.Delete(videoPath);
+                        }
 
-                    if (File.Exists(wavPath))
-                        File.Delete(wavPath);
+                        if (File.Exists(wavPath))
+                            File.Delete(wavPath);
+                    }
+                    catch (Exception exception)
+                    {
+                        UnityEngine.Debug.LogError(
+                            $"[MIDI Recorder] Failed to move the final MP4 to " +
+                            $"'{finalVideoPath}': {exception}");
+
+                        SetStatus("Could not save the MP4. Check the Console.");
+                        isSaving = false;
+                        yield break;
+                    }
                 }
 
                 UnityEngine.Debug.Log(

@@ -49,12 +49,17 @@ namespace ARPIANO.Scripts.Recording
         private BlockingCollection<byte[]> frameQueue;
         private Task writerTask;
 
+        private bool encodingResultReceived;
+        private bool encodingSucceeded;
+
         public bool IsRecording => isRecording;
         public bool IsEncoding => isEncoding;
 
-        private string RecordingsDirectory =>
+        // persistentDataPath is always writable, including when the game is
+        // installed under a read-only location such as Program Files.
+        public string VideoDirectory =>
             Path.Combine(
-                Directory.GetParent(Application.dataPath).FullName,
+                Application.persistentDataPath,
                 "Recordings",
                 "Video");
 
@@ -82,13 +87,13 @@ namespace ARPIANO.Scripts.Recording
 
             try
             {
-                Directory.CreateDirectory(RecordingsDirectory);
+                Directory.CreateDirectory(VideoDirectory);
 
                 string timestamp = DateTime.Now.ToString(
                     "yyyyMMdd_HHmmss");
 
                 framesDirectory = Path.Combine(
-                    RecordingsDirectory, $"frames_{timestamp}");
+                    VideoDirectory, $"frames_{timestamp}");
 
                 Directory.CreateDirectory(framesDirectory);
 
@@ -96,7 +101,11 @@ namespace ARPIANO.Scripts.Recording
                     framesDirectory, "capture.rgb");
 
                 outputPath = Path.Combine(
-                    RecordingsDirectory, $"recording_{timestamp}.mp4");
+                    VideoDirectory, $"recording_{timestamp}.mp4");
+
+                isEncoding = false;
+                encodingResultReceived = false;
+                encodingSucceeded = false;
 
                 screenCaptureTarget = new RenderTexture(
                     Screen.width,
@@ -341,45 +350,87 @@ namespace ARPIANO.Scripts.Recording
                 $"Encoding {frameCount} frames over {elapsed:F2}s " +
                 $"at {fps} FPS.");
 
+            encodingResultReceived = false;
+            encodingSucceeded = false;
+
             var callbacks = new RecordingCallbacks(success =>
             {
-                if (success && File.Exists(outputPath))
-                {
-                    Debug.Log($"MP4 recording saved: {outputPath}");
+                if (encodingResultReceived)
+                    return;
 
-                    try
-                    {
-                        if (Directory.Exists(framesDirectory))
-                        {
-                            Directory.Delete(framesDirectory, true);
-                        }
-
-                        Debug.Log(
-                            $"Temporary recording folder removed: {framesDirectory}");
-                    }
-                    catch (Exception exception)
-                    {
-                        Debug.LogError(
-                            $"Failed to delete temporary recording folder " +
-                            $"'{framesDirectory}': {exception}");
-                    }
-                }
-                else
-                {
-                    Debug.LogError(
-                        $"FFmpeg failed or MP4 is missing. " +
-                        $"Temporary data retained at: {framesDirectory}");
-                }
-
-                isEncoding = false;
+                encodingResultReceived = true;
+                encodingSucceeded = success;
             });
 
             ffmpegProcess = FFmpeg.Execute(command, callbacks);
 
-            while (isEncoding && ffmpegProcess != null &&
-                   !ffmpegProcess.IsDone)
-            {
+            // The result is delivered through the FFmpeg callback queue on
+            // the main thread. Wait for it explicitly instead of relying on
+            // progress parsing, which is driven by separate log events.
+            while (!encodingResultReceived)
                 yield return null;
+
+            FinalizeEncoding(encodingSucceeded);
+        }
+
+        private void FinalizeEncoding(bool ffmpegSucceeded)
+        {
+            bool fileExists = false;
+            long fileSize = 0;
+
+            try
+            {
+                if (File.Exists(outputPath))
+                {
+                    fileExists = true;
+                    fileSize = new FileInfo(outputPath).Length;
+                }
+            }
+            catch (Exception exception)
+            {
+                Debug.LogError(
+                    $"Could not verify MP4 output '{outputPath}': {exception}");
+            }
+
+            bool verified = ffmpegSucceeded && fileExists && fileSize > 0;
+
+            if (verified)
+            {
+                Debug.Log(
+                    $"MP4 recording saved: {outputPath} ({fileSize} bytes)");
+                TryDeleteFramesDirectory();
+            }
+            else
+            {
+                Debug.LogError(
+                    $"FFmpeg failed or MP4 is missing/empty. " +
+                    $"ffmpegSucceeded={ffmpegSucceeded}, " +
+                    $"fileExists={fileExists}, fileSize={fileSize}. " +
+                    $"Temporary data retained at: {framesDirectory}");
+            }
+
+            isEncoding = false;
+        }
+
+        private void TryDeleteFramesDirectory()
+        {
+            if (string.IsNullOrEmpty(framesDirectory))
+                return;
+
+            try
+            {
+                if (Directory.Exists(framesDirectory))
+                {
+                    Directory.Delete(framesDirectory, true);
+                    Debug.Log(
+                        $"Temporary recording folder removed: {framesDirectory}");
+                }
+            }
+            catch (Exception exception)
+            {
+                Debug.LogError(
+                    $"Failed to delete temporary recording folder " +
+                    $"'{framesDirectory}': {exception}");
             }
         }
 
@@ -463,19 +514,37 @@ namespace ARPIANO.Scripts.Recording
         {
             savedPath = null;
 
-            if (IsProcessing || string.IsNullOrEmpty(outputPath))
+            if (IsProcessing)
+            {
+                Debug.LogWarning(
+                    "Cannot finalize MP4 recording while processing is still running.");
                 return false;
+            }
 
-            if (!File.Exists(outputPath))
+            if (string.IsNullOrEmpty(outputPath))
+            {
+                Debug.LogError("Cannot finalize MP4 recording: no output path.");
                 return false;
+            }
 
-            string safeName = Path.GetFileNameWithoutExtension(fileName);
+            if (!File.Exists(outputPath) ||
+                new FileInfo(outputPath).Length == 0)
+            {
+                Debug.LogError(
+                    $"Cannot finalize MP4 recording: '{outputPath}' is missing or empty.");
+                return false;
+            }
+
+            string safeName = SanitizeFileName(fileName);
 
             if (string.IsNullOrWhiteSpace(safeName))
+            {
+                Debug.LogError("Cannot finalize MP4 recording: invalid filename.");
                 return false;
+            }
 
             string destination = Path.Combine(
-                RecordingsDirectory,
+                VideoDirectory,
                 safeName + ".mp4");
 
             try
@@ -489,6 +558,8 @@ namespace ARPIANO.Scripts.Recording
                     return true;
                 }
 
+                Directory.CreateDirectory(VideoDirectory);
+
                 if (File.Exists(destination))
                     File.Delete(destination);
 
@@ -501,9 +572,53 @@ namespace ARPIANO.Scripts.Recording
             }
             catch (Exception exception)
             {
-                Debug.LogError($"Could not rename MP4 recording: {exception}");
+                Debug.LogError(
+                    $"Could not rename MP4 recording from '{outputPath}' " +
+                    $"to '{destination}': {exception}");
                 return false;
             }
+        }
+
+        public static string SanitizeFileName(string fileName)
+        {
+            if (string.IsNullOrWhiteSpace(fileName))
+                return null;
+
+            string name = Path.GetFileNameWithoutExtension(fileName.Trim());
+
+            foreach (char c in Path.GetInvalidFileNameChars())
+                name = name.Replace(c, '_');
+
+            name = name.Trim().TrimEnd('.', ' ');
+
+            if (string.IsNullOrWhiteSpace(name) ||
+                name == "." ||
+                name == "..")
+            {
+                return null;
+            }
+
+            string[] reservedNames =
+            {
+                "CON", "PRN", "AUX", "NUL",
+                "COM1", "COM2", "COM3", "COM4", "COM5",
+                "COM6", "COM7", "COM8", "COM9",
+                "LPT1", "LPT2", "LPT3", "LPT4", "LPT5",
+                "LPT6", "LPT7", "LPT8", "LPT9"
+            };
+
+            foreach (string reserved in reservedNames)
+            {
+                if (string.Equals(
+                    name,
+                    reserved,
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    return "_" + name;
+                }
+            }
+
+            return name;
         }
 
     }

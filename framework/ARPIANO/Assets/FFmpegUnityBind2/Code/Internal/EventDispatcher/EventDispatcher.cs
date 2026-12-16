@@ -1,11 +1,14 @@
-﻿using System.Collections.Generic;
+﻿using System;
+using System.Collections.Concurrent;
 using UnityEngine;
 
 namespace FFmpegUnityBind2.Internal
 {
     class EventDispatcher : MonoBehaviour
     {
-        static readonly Queue<Event> events = new Queue<Event>();
+        // Events are enqueued from FFmpeg's stdout/stderr reader threads as well
+        // as the process completion thread, so the queue must be thread-safe.
+        static readonly ConcurrentQueue<Event> events = new ConcurrentQueue<Event>();
 
         public static void Invoke(Event @event)
         {
@@ -14,9 +17,16 @@ namespace FFmpegUnityBind2.Internal
 
         static void TryExecute()
         {
-            if (events.Count > 0)
+            while (events.TryDequeue(out Event @event))
             {
-                events.Dequeue()?.Handle();
+                try
+                {
+                    @event?.Handle();
+                }
+                catch (Exception exception)
+                {
+                    Debug.LogException(exception);
+                }
             }
         }
 
